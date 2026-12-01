@@ -12,7 +12,7 @@ static NSString *const reverseScrollKey = @"ReverseVerticalScroll";
 
 typedef struct {
     uint8_t controls, wirelessStatus, wheel;
-    bool divertRequested, active, canReverseWheel;
+    bool divertRequested, active, canReverseWheel, wheelDirectionKnown, wheelReversed;
     Gesture gesture;
 } Mouse;
 
@@ -113,7 +113,7 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
 
 - (void)readWheelDirectionForSlot:(unsigned)slot {
     Mouse *mouse = &mice[slot];
-    if (!mouse->canReverseWheel || ![NSUserDefaults.standardUserDefaults objectForKey:reverseScrollKey]) return;
+    if (!mouse->canReverseWheel) return;
     [self send:longReport to:receiver ? (uint8_t)slot : host feature:mouse->wheel
        function:0x10 | softwareID p0:0 p1:0 p2:0];
 }
@@ -212,15 +212,20 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
             [self readWheelDirectionForSlot:slot];
         } else if (function == (0x10 | softwareID) && mouse->canReverseWheel) {
             // Preserve the wheel's resolution, reporting target and firmware-specific mode bytes.
-            uint8_t inverted = [NSUserDefaults.standardUserDefaults boolForKey:reverseScrollKey] ? 0x04 : 0;
+            mouse->wheelDirectionKnown = (params[0] & 1) == 0;
+            mouse->wheelReversed = (params[0] & 0x04) != 0;
+            NSNumber *selection = [NSUserDefaults.standardUserDefaults objectForKey:reverseScrollKey];
+            if (!selection || !mouse->wheelDirectionKnown) return;
+            uint8_t inverted = selection.boolValue ? 0x04 : 0;
             uint8_t mode = (params[0] & ~0x04) | inverted;
-            if (mode != params[0] && (params[0] & 1) == 0) {
+            if (mode != params[0]) {
                 [self send:longReport to:address feature:mouse->wheel function:0x20 | softwareID
                        p0:mode p1:params[1] p2:params[2]];
             }
         } else if (function == (0x20 | softwareID)) {
+            mouse->wheelReversed = (params[0] & 0x04) != 0;
             os_log(OS_LOG_DEFAULT, "Vertical wheel inversion %{public}s at HID++ address %{public}u",
-                   (params[0] & 0x04) ? "on" : "off", address);
+                   mouse->wheelReversed ? "on" : "off", address);
         }
         return;
     }
@@ -311,21 +316,39 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
     [self startMonitoring];
     if ([NSProcessInfo.processInfo.arguments containsObject:@"--open-at-login"] &&
         SMAppService.mainAppService.status == SMAppServiceStatusNotRegistered) [self toggleLogin];
+    os_log(OS_LOG_DEFAULT, "Open at Login service status: %{public}ld", (long)SMAppService.mainAppService.status);
     if (!CGPreflightPostEventAccess() || IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted) {
         [self requestPermissions];
     }
 }
 
 - (void)menuWillOpen:(__unused NSMenu *)menu {
-    self.scrollItem.state = [NSUserDefaults.standardUserDefaults boolForKey:reverseScrollKey] ? NSControlStateValueOn : NSControlStateValueOff;
+    self.scrollItem.state = [self scrollDirectionState];
     self.loginItem.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     self.permissionItem.hidden = CGPreflightPostEventAccess() &&
         IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted;
 }
 
+- (NSControlStateValue)scrollDirectionState {
+    NSNumber *selection = [NSUserDefaults.standardUserDefaults objectForKey:reverseScrollKey];
+    if (selection) return selection.boolValue ? NSControlStateValueOn : NSControlStateValueOff;
+
+    bool normal = false, reversed = false;
+    for (Link *link in self.links) {
+        for (unsigned slot = 0; slot <= 6; slot++) {
+            Mouse *mouse = &link->mice[slot];
+            if (!mouse->wheelDirectionKnown) continue;
+            if (mouse->wheelReversed) reversed = true;
+            else normal = true;
+        }
+    }
+    if (normal && reversed) return NSControlStateValueMixed;
+    return reversed ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
 - (void)toggleScrollDirection {
-    NSUserDefaults *settings = NSUserDefaults.standardUserDefaults;
-    [settings setBool:![settings boolForKey:reverseScrollKey] forKey:reverseScrollKey];
+    [NSUserDefaults.standardUserDefaults setBool:[self scrollDirectionState] != NSControlStateValueOn
+                                          forKey:reverseScrollKey];
     for (Link *link in self.links) [link refreshWheelDirections];
 }
 
