@@ -1,6 +1,6 @@
 # MX Gesture
 
-<img src="Assets/AppIcon.png" width="112" alt="MX Gesture app icon">
+<img src="Assets/AppIcon.png" width="224" alt="MX Gesture app icon">
 
 A small native macOS background app for the Logitech MX Master 3 and 3S. It uses HID++ for the dedicated thumb gesture button and the main scroll wheel, with no separate helper, polling loop, or network access.
 
