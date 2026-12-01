@@ -14,7 +14,7 @@ A small native macOS background app for the Logitech MX Master 3 and 3S. It uses
 | Hold and move left | Control–Option–Command–C |
 | Hold and move right | Control–Option–Command–M |
 
-Each press triggers one action. The two letter shortcuts are sent to macOS for your existing keyboard shortcut bindings to handle.
+A tap or swipe fires as soon as it's recognized. While holding the thumb button, you can swipe in a different direction immediately or pause briefly before swiping in the same direction again. The two letter shortcuts are sent to macOS for your existing keyboard shortcut bindings to handle.
 
 Open the MX Gesture app icon in Applications for its settings window. Use **Reverse Vertical Scrolling** to flip the main wheel on compatible connected MX mice. The app writes the wheel direction through HID++, so trackpad settings and the horizontal thumb wheel keep their own direction. The selection is applied when a mouse reconnects.
 

@@ -4,21 +4,25 @@
 #import <IOKit/hid/IOHIDLib.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <os/log.h>
+#include <dlfcn.h>
+#include <time.h>
 #include "Gesture.h"
 
 static const uint8_t shortReport = 0x10, longReport = 0x11;
 static const uint8_t host = 0xFF, softwareID = 0x0B;
 static const uint16_t gestureCID = 0x00C3;
 static NSString *const reverseScrollKey = @"ReverseVerticalScroll";
+static dispatch_queue_t actionQueue;
+static bool profileGestures;
 
 typedef struct {
     uint16_t pid;
-    uint8_t controls, wirelessStatus, wheel;
+    uint8_t controls, controlsVersion, wirelessStatus, wheel;
     bool divertRequested, active, canReverseWheel, wheelDirectionKnown, wheelReversed;
     Gesture gesture;
 } Mouse;
 
-@interface GestureApp : NSObject <NSApplicationDelegate>
+@interface GestureApp : NSObject <NSApplicationDelegate, NSWindowDelegate>
 - (void)updateStatus;
 @end
 
@@ -61,19 +65,36 @@ static long numberProperty(IOHIDDeviceRef device, CFStringRef key) {
     return [value isKindOfClass:NSNumber.class] ? [value longValue] : 0;
 }
 
+static uint64_t uptimeNs(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static bool notifyDock(Action action) {
+    typedef int (*DockNotification)(CFStringRef, int);
+    static DockNotification send;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *framework = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY);
+        if (framework) send = (DockNotification)dlsym(framework, "CoreDockSendNotification");
+    });
+    CFStringRef name = action == AppExpose ? CFSTR("com.apple.expose.front.awake") : CFSTR("com.apple.expose.awake");
+    return send && send(name, 0) == 0;
+}
+
 static void performAction(Action action) {
-    if (action == NoAction) return;
-    os_log(OS_LOG_DEFAULT, "Gesture action %{public}d", action);
     if (action == MissionControl || action == AppExpose) {
-        NSWorkspaceOpenConfiguration *configuration = [NSWorkspaceOpenConfiguration configuration];
-        configuration.arguments = action == AppExpose ? @[@"2"] : @[];
-        configuration.addsToRecentItems = NO;
-        NSURL *url = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.apple.exposelauncher"];
-        [NSWorkspace.sharedWorkspace openApplicationAtURL:url ?: [NSURL fileURLWithPath:@"/System/Applications/Mission Control.app"]
-                                          configuration:configuration
-                                      completionHandler:^(__unused NSRunningApplication *app, NSError *error) {
-            if (error) os_log_error(OS_LOG_DEFAULT, "Mission Control launch: %{public}@", error.localizedDescription);
-        }];
+        if (notifyDock(action)) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSWorkspaceOpenConfiguration *configuration = [NSWorkspaceOpenConfiguration configuration];
+            configuration.arguments = action == AppExpose ? @[@"2"] : @[];
+            configuration.addsToRecentItems = NO;
+            NSURL *url = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.apple.exposelauncher"];
+            [NSWorkspace.sharedWorkspace openApplicationAtURL:url ?: [NSURL fileURLWithPath:@"/System/Applications/Mission Control.app"]
+                                              configuration:configuration
+                                          completionHandler:^(__unused NSRunningApplication *app, NSError *error) {
+                if (error) os_log_error(OS_LOG_DEFAULT, "Mission Control launch: %{public}@", error.localizedDescription);
+            }];
+        });
         return;
     }
 
@@ -86,6 +107,18 @@ static void performAction(Action action) {
         CGEventPost(kCGHIDEventTap, event);
         CFRelease(event);
     }
+}
+
+static void enqueueAction(Action action, uint64_t reportTime) {
+    if (action == NoAction) return;
+    dispatch_async(actionQueue, ^{
+        uint64_t began = profileGestures ? uptimeNs() : 0;
+        performAction(action);
+        if (profileGestures) {
+            os_log(OS_LOG_DEFAULT, "Gesture profile action=%{public}d report_to_dispatch_us=%{public}llu dispatch_us=%{public}llu",
+                   action, (began - reportTime) / 1000, (uptimeNs() - began) / 1000);
+        }
+    });
 }
 
 static void inputReport(void *context, IOReturn result, __unused void *sender, __unused IOHIDReportType type,
@@ -237,6 +270,7 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
     if (feature == 0) {
         if (function == softwareID && params[0]) {
             mouse->controls = params[0];
+            mouse->controlsVersion = params[2];
             [self setDiversion:YES slot:slot];
         } else if (function == softwareID + 1) {
             mouse->wirelessStatus = params[0];
@@ -280,8 +314,8 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
     if (function == (0x30 | softwareID) && be16(params) == gestureCID) {
         if (!mouse->active) {
             mouse->active = true;
-            os_log(OS_LOG_DEFAULT, "Gesture button connected via %{public}s on HID++ address %{public}u",
-                   receiver ? (bolt ? "Bolt" : "Unifying") : "Bluetooth", address);
+            os_log(OS_LOG_DEFAULT, "Gesture button connected via %{public}s on HID++ address %{public}u (controls v%{public}u)",
+                   receiver ? (bolt ? "Bolt" : "Unifying") : "Bluetooth", address, mouse->controlsVersion);
             [self.owner updateStatus];
         }
         return;
@@ -293,9 +327,17 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
         for (unsigned offset = 0; offset < 8; offset += 2) {
             if (be16(params + offset) == gestureCID) pressed = true;
         }
-        performAction(gestureButton(&mouse->gesture, pressed));
+        if (pressed == mouse->gesture.pressed) return;
+        uint64_t now = profileGestures ? uptimeNs() : 0;
+        if (profileGestures) {
+            os_log(OS_LOG_DEFAULT, "Gesture profile button=%{public}s", pressed ? "down" : "up");
+        }
+        enqueueAction(gestureButton(&mouse->gesture, pressed, mouse->controlsVersion >= 5), now);
     } else if (function == 0x10) {
-        performAction(gestureMotion(&mouse->gesture, (int16_t)be16(params), (int16_t)be16(params + 2)));
+        if (!mouse->gesture.pressed) return;
+        uint64_t now = uptimeNs();
+        enqueueAction(gestureMotion(&mouse->gesture, (int16_t)be16(params),
+                                    (int16_t)be16(params + 2), now / NSEC_PER_MSEC), now);
     }
 }
 
@@ -338,11 +380,13 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
 
 - (void)applicationDidFinishLaunching:(__unused NSNotification *)notification {
     self.links = [NSMutableArray array];
+    NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
+    profileGestures = [arguments containsObject:@"--profile-gestures"];
+    actionQueue = dispatch_queue_create("com.inndevs.mx-gesture.actions", DISPATCH_QUEUE_SERIAL);
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(didWake:)
                                                             name:NSWorkspaceDidWakeNotification object:nil];
     [self startMonitoring];
 
-    NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
     SMAppServiceStatus loginStatus = SMAppService.mainAppService.status;
     if ([arguments containsObject:@"--open-at-login"] &&
         (loginStatus == SMAppServiceStatusNotRegistered || loginStatus == SMAppServiceStatusNotFound)) [self toggleLogin];
@@ -367,6 +411,7 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
             backing:NSBackingStoreBuffered defer:NO];
         self.settings.title = @"MX Gesture";
         self.settings.releasedWhenClosed = NO;
+        self.settings.delegate = self;
         [self.settings center];
 
         self.connectionLabel = [NSTextField wrappingLabelWithString:@""];
@@ -403,8 +448,17 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
     }
 
     [self updateStatus];
+    [self refreshSettingsControls];
     [NSApp activate];
     [self.settings makeKeyAndOrderFront:nil];
+}
+
+- (void)windowWillClose:(__unused NSNotification *)notification {
+    self.connectionLabel = nil;
+    self.permissionsButton = nil;
+    self.loginButton = nil;
+    self.scrollButton = nil;
+    self.settings = nil;
 }
 
 - (NSControlStateValue)scrollDirectionState {
@@ -428,7 +482,7 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
     [NSUserDefaults.standardUserDefaults setBool:[self scrollDirectionState] != NSControlStateValueOn
                                           forKey:reverseScrollKey];
     for (Link *link in self.links) [link refreshWheelDirections];
-    [self updateStatus];
+    [self refreshSettingsControls];
 }
 
 - (void)requestPermissions {
@@ -436,7 +490,7 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
     if (IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted) {
         IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
     }
-    [self updateStatus];
+    [self refreshSettingsControls];
 }
 
 - (void)toggleLogin {
@@ -451,7 +505,7 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
         NSAlert *alert = [NSAlert alertWithError:error];
         [alert runModal];
     }
-    [self updateStatus];
+    [self refreshSettingsControls];
 }
 
 - (void)updateStatus {
@@ -480,9 +534,14 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
         else detail = @"waiting for an MX Master 3 or 3S";
         [routes addObject:[NSString stringWithFormat:@"%@ — %@", transport, detail]];
     }
-    self.connectionLabel.stringValue = routes.count ? [routes componentsJoinedByString:@"\n"] :
+    NSString *status = routes.count ? [routes componentsJoinedByString:@"\n"] :
         @"Waiting for an MX Master 3, MX Master 3S, or Logitech receiver.";
+    if (![self.connectionLabel.stringValue isEqualToString:status]) self.connectionLabel.stringValue = status;
+    self.scrollButton.state = [self scrollDirectionState];
+}
 
+- (void)refreshSettingsControls {
+    if (!self.settings) return;
     self.scrollButton.state = [self scrollDirectionState];
     SMAppServiceStatus loginStatus = SMAppService.mainAppService.status;
     self.loginButton.state = loginStatus == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
