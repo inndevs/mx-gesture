@@ -314,8 +314,9 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(didWake:)
                                                             name:NSWorkspaceDidWakeNotification object:nil];
     [self startMonitoring];
+    SMAppServiceStatus loginStatus = SMAppService.mainAppService.status;
     if ([NSProcessInfo.processInfo.arguments containsObject:@"--open-at-login"] &&
-        SMAppService.mainAppService.status == SMAppServiceStatusNotRegistered) [self toggleLogin];
+        (loginStatus == SMAppServiceStatusNotRegistered || loginStatus == SMAppServiceStatusNotFound)) [self toggleLogin];
     os_log(OS_LOG_DEFAULT, "Open at Login service status: %{public}ld", (long)SMAppService.mainAppService.status);
     if (!CGPreflightPostEventAccess() || IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted) {
         [self requestPermissions];
