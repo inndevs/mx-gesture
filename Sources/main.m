@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <CoreServices/CoreServices.h>
 #import <IOKit/hid/IOHIDLib.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <os/log.h>
@@ -11,19 +12,21 @@ static const uint16_t gestureCID = 0x00C3;
 static NSString *const reverseScrollKey = @"ReverseVerticalScroll";
 
 typedef struct {
+    uint16_t pid;
     uint8_t controls, wirelessStatus, wheel;
     bool divertRequested, active, canReverseWheel, wheelDirectionKnown, wheelReversed;
     Gesture gesture;
 } Mouse;
 
-@interface GestureApp : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@interface GestureApp : NSObject <NSApplicationDelegate>
 - (void)updateStatus;
 @end
 
 @interface Link : NSObject {
 @public
     IOHIDDeviceRef device;
-    bool receiver, bolt;
+    bool receiver, bolt, announced;
+    NSInteger pairingCount;
     Mouse mice[7]; // 0 is a direct Bluetooth connection, 1–6 are receiver slots.
     uint8_t input[64];
 }
@@ -46,6 +49,11 @@ static bool isMaster(uint16_t pid) {
         default:
             return false;
     }
+}
+
+static NSString *modelName(uint16_t pid) {
+    return pid == 0xB034 || pid == 0xB035 || pid == 0xB043 || pid == 0xB044
+        ? @"MX Master 3S" : @"MX Master 3";
 }
 
 static long numberProperty(IOHIDDeviceRef device, CFStringRef key) {
@@ -128,13 +136,36 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
         return;
     }
 
-    // Ask for link-state notifications and an announcement of occupied slots.
+    // Turn on wireless notifications before triggering device arrivals. Some
+    // receivers with notifications disabled acknowledge the trigger silently.
+    [self send:shortReport to:host feature:0x81 function:0x02 p0:0 p1:0 p2:0];
     [self send:shortReport to:host feature:0x81 function:0 p0:0 p1:0 p2:0];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        [self announceSlots];
+    });
+}
+
+- (void)announceSlots {
+    if (!device || announced) return;
+    announced = true;
     [self send:shortReport to:host feature:0x80 function:0x02 p0:0x02 p1:0 p2:0];
+    if (pairingCount == 0) return;
+
     for (uint8_t slot = 1; slot <= 6; slot++) {
         uint8_t subregister = bolt ? 0x50 + slot : 0x20 + slot - 1;
-        [self send:shortReport to:host feature:0x83 function:0xB5 p0:subregister p1:0 p2:0];
+        // Stagger reads to avoid crowding the receiver while slot arrivals are in flight.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, slot * 45 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [self send:shortReport to:host feature:0x83 function:0xB5 p0:subregister p1:0 p2:0];
+        });
     }
+}
+
+- (void)recordSlot:(unsigned)slot pid:(uint16_t)pid online:(BOOL)online {
+    Mouse *mouse = &mice[slot];
+    bool changed = mouse->pid != pid;
+    if (changed || !online) *mouse = (Mouse){.pid = pid};
+    if (online && isMaster(pid) && (changed || !mouse->active)) [self probe:slot];
+    [self.owner updateStatus];
 }
 
 - (void)setDiversion:(BOOL)enabled slot:(unsigned)slot {
@@ -163,12 +194,26 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
     uint8_t address = bytes[1], feature = bytes[2], function = bytes[3];
     const uint8_t *params = bytes + 4;
     if (receiver && address == host) {
-        if (feature == 0x81 && function == 0 && (params[1] & 1) == 0) {
-            [self send:shortReport to:host feature:0x80 function:0 p0:params[0] p1:params[1] | 1 p2:params[2]];
+        if (feature == 0x81 && function == 0x02) {
+            pairingCount = params[1];
+            os_log(OS_LOG_DEFAULT, "%{public}s receiver reports %{public}ld paired device(s)",
+                   bolt ? "Bolt" : "Unifying", (long)pairingCount);
+            [self.owner updateStatus];
+        } else if (feature == 0x81 && function == 0) {
+            if (params[1] & 1) [self announceSlots];
+            else [self send:shortReport to:host feature:0x80 function:0
+                       p0:params[0] p1:params[1] | 1 p2:params[2]];
+        } else if (feature == 0x80 && function == 0) {
+            [self announceSlots];
         } else if (feature == 0x83 && function == 0xB5 && length == 20) {
             int slot = bolt ? params[0] - 0x50 : params[0] - 0x20 + 1;
             uint16_t pid = bolt ? ((uint16_t)params[3] << 8) | params[2] : be16(params + 3);
-            if (slot >= 1 && slot <= 6 && isMaster(pid)) [self probe:(unsigned)slot];
+            os_log_info(OS_LOG_DEFAULT, "Receiver slot %{public}d: product %{public}04x, flags %{public}02x",
+                        slot, pid, params[1]);
+            if (slot >= 1 && slot <= 6 && isMaster(pid)) {
+                BOOL online = !bolt || (params[1] & 0x40) == 0;
+                [self recordSlot:(unsigned)slot pid:pid online:online];
+            }
         }
         return;
     }
@@ -176,14 +221,16 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
     if (receiver ? (address < 1 || address > 6) : address != host) return;
     unsigned slot = receiver ? address : 0;
     Mouse *mouse = &mice[slot];
-    if (receiver && feature == 0x41 && reportID == shortReport) {
+    if (receiver && feature == 0x40 && (function & 2) && reportID == shortReport) {
+        [self recordSlot:slot pid:0 online:NO];
+        return;
+    }
+    if (receiver && feature == 0x41 && (reportID == shortReport || function == (bolt ? 0x10 : 0x04))) {
         uint16_t pid = ((uint16_t)params[2] << 8) | params[1];
-        if ((params[0] & 0x40) || !isMaster(pid)) {
-            *mouse = (Mouse){0};
-            [self.owner updateStatus];
-        } else {
-            [self probe:slot];
-        }
+        os_log_info(OS_LOG_DEFAULT, "Receiver link on slot %{public}u: product %{public}04x, flags %{public}02x",
+                    slot, pid, params[0]);
+        if (!pid) pid = mouse->pid;
+        [self recordSlot:slot pid:pid online:(params[0] & 0x40) == 0];
         return;
     }
 
@@ -233,7 +280,8 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
     if (function == (0x30 | softwareID) && be16(params) == gestureCID) {
         if (!mouse->active) {
             mouse->active = true;
-            os_log(OS_LOG_DEFAULT, "Gesture button connected on HID++ address %{public}u", address);
+            os_log(OS_LOG_DEFAULT, "Gesture button connected via %{public}s on HID++ address %{public}u",
+                   receiver ? (bolt ? "Bolt" : "Unifying") : "Bluetooth", address);
             [self.owner updateStatus];
         }
         return;
@@ -267,11 +315,11 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
 @end
 
 @interface GestureApp ()
-@property NSStatusItem *status;
-@property NSMenuItem *connectionItem;
-@property NSMenuItem *permissionItem;
-@property NSMenuItem *loginItem;
-@property NSMenuItem *scrollItem;
+@property NSWindow *settings;
+@property NSTextField *connectionLabel;
+@property NSButton *permissionsButton;
+@property NSButton *loginButton;
+@property NSButton *scrollButton;
 @property NSMutableArray<Link *> *links;
 @property IOHIDManagerRef manager;
 - (void)addDevice:(IOHIDDeviceRef)device;
@@ -290,44 +338,73 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
 
 - (void)applicationDidFinishLaunching:(__unused NSNotification *)notification {
     self.links = [NSMutableArray array];
-    self.status = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    self.status.button.image = [NSImage imageWithSystemSymbolName:@"computermouse" accessibilityDescription:@"MX Gesture"];
-    self.status.button.toolTip = @"MX Gesture";
-    NSMenu *menu = [[NSMenu alloc] init];
-    menu.delegate = self;
-    self.connectionItem = [menu addItemWithTitle:@"Looking for an MX Master 3 or 3S" action:nil keyEquivalent:@""];
-    [menu addItem:NSMenuItem.separatorItem];
-    for (NSString *title in @[@"Tap or ↓   Mission Control", @"↑   App Exposé", @"←   ⌃⌥⌘C", @"→   ⌃⌥⌘M"]) {
-        [menu addItemWithTitle:title action:nil keyEquivalent:@""];
-    }
-    [menu addItem:NSMenuItem.separatorItem];
-    self.scrollItem = [menu addItemWithTitle:@"Reverse Vertical Scrolling" action:@selector(toggleScrollDirection) keyEquivalent:@""];
-    self.scrollItem.target = self;
-    self.permissionItem = [menu addItemWithTitle:@"Grant Permissions…" action:@selector(requestPermissions) keyEquivalent:@""];
-    self.loginItem = [menu addItemWithTitle:@"Open at Login" action:@selector(toggleLogin) keyEquivalent:@""];
-    [menu addItemWithTitle:@"Reconnect Mice" action:@selector(reconnect) keyEquivalent:@""].target = self;
-    [menu addItemWithTitle:@"Quit MX Gesture" action:@selector(terminate:) keyEquivalent:@"q"];
-    self.permissionItem.target = self;
-    self.loginItem.target = self;
-    self.status.menu = menu;
-
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(didWake:)
                                                             name:NSWorkspaceDidWakeNotification object:nil];
     [self startMonitoring];
+
+    NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
     SMAppServiceStatus loginStatus = SMAppService.mainAppService.status;
-    if ([NSProcessInfo.processInfo.arguments containsObject:@"--open-at-login"] &&
+    if ([arguments containsObject:@"--open-at-login"] &&
         (loginStatus == SMAppServiceStatusNotRegistered || loginStatus == SMAppServiceStatusNotFound)) [self toggleLogin];
-    os_log(OS_LOG_DEFAULT, "Open at Login service status: %{public}ld", (long)SMAppService.mainAppService.status);
-    if (!CGPreflightPostEventAccess() || IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted) {
-        [self requestPermissions];
-    }
+
+    NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+    BOOL loginLaunch = [event paramDescriptorForKeyword:keyAELaunchedAsLogInItem] ||
+        [event paramDescriptorForKeyword:keyAELaunchedAsServiceItem];
+    OSType launchReason = [event paramDescriptorForKeyword:keyAEPropData].enumCodeValue;
+    loginLaunch = loginLaunch || launchReason == keyAELaunchedAsLogInItem || launchReason == keyAELaunchedAsServiceItem;
+    if (!loginLaunch && ![arguments containsObject:@"--background"]) [self showSettings];
 }
 
-- (void)menuWillOpen:(__unused NSMenu *)menu {
-    self.scrollItem.state = [self scrollDirectionState];
-    self.loginItem.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
-    self.permissionItem.hidden = CGPreflightPostEventAccess() &&
-        IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted;
+- (BOOL)applicationShouldHandleReopen:(__unused NSApplication *)app hasVisibleWindows:(__unused BOOL)visible {
+    [self showSettings];
+    return NO;
+}
+
+- (void)showSettings {
+    if (!self.settings) {
+        self.settings = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 420, 304)
+            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+            backing:NSBackingStoreBuffered defer:NO];
+        self.settings.title = @"MX Gesture";
+        self.settings.releasedWhenClosed = NO;
+        [self.settings center];
+
+        self.connectionLabel = [NSTextField wrappingLabelWithString:@""];
+        self.connectionLabel.textColor = NSColor.secondaryLabelColor;
+        NSTextField *bindings = [NSTextField wrappingLabelWithString:
+            @"Tap or ↓   Mission Control    ·    ↑   App Exposé\n←   ⌃⌥⌘C    ·    →   ⌃⌥⌘M"];
+        self.scrollButton = [NSButton checkboxWithTitle:@"Reverse Vertical Scrolling" target:self action:@selector(toggleScrollDirection)];
+        self.scrollButton.allowsMixedState = YES;
+        self.loginButton = [NSButton checkboxWithTitle:@"Open at Login" target:self action:@selector(toggleLogin)];
+        self.permissionsButton = [NSButton buttonWithTitle:@"Grant Permissions…" target:self action:@selector(requestPermissions)];
+        NSButton *rescan = [NSButton buttonWithTitle:@"Rescan Devices" target:self action:@selector(rescanDevices)];
+        rescan.toolTip = @"Rediscover receivers and reapply settings to their paired mice.";
+        NSButton *quit = [NSButton buttonWithTitle:@"Quit MX Gesture" target:NSApp action:@selector(terminate:)];
+        NSStackView *buttons = [NSStackView stackViewWithViews:@[rescan, quit]];
+        buttons.spacing = 10;
+
+        NSStackView *content = [NSStackView stackViewWithViews:@[
+            self.connectionLabel, bindings, self.scrollButton, self.loginButton, self.permissionsButton, buttons
+        ]];
+        content.orientation = NSUserInterfaceLayoutOrientationVertical;
+        content.alignment = NSLayoutAttributeLeading;
+        content.spacing = 12;
+        content.translatesAutoresizingMaskIntoConstraints = NO;
+        NSView *view = self.settings.contentView;
+        [view addSubview:content];
+        [NSLayoutConstraint activateConstraints:@[
+            [content.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:22],
+            [content.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-22],
+            [content.topAnchor constraintEqualToAnchor:view.topAnchor constant:22],
+            [content.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-18],
+            [self.connectionLabel.widthAnchor constraintLessThanOrEqualToAnchor:content.widthAnchor],
+            [bindings.widthAnchor constraintLessThanOrEqualToAnchor:content.widthAnchor]
+        ]];
+    }
+
+    [self updateStatus];
+    [NSApp activate];
+    [self.settings makeKeyAndOrderFront:nil];
 }
 
 - (NSControlStateValue)scrollDirectionState {
@@ -351,6 +428,7 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
     [NSUserDefaults.standardUserDefaults setBool:[self scrollDirectionState] != NSControlStateValueOn
                                           forKey:reverseScrollKey];
     for (Link *link in self.links) [link refreshWheelDirections];
+    [self updateStatus];
 }
 
 - (void)requestPermissions {
@@ -358,6 +436,7 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
     if (IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted) {
         IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
     }
+    [self updateStatus];
 }
 
 - (void)toggleLogin {
@@ -372,18 +451,43 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
         NSAlert *alert = [NSAlert alertWithError:error];
         [alert runModal];
     }
+    [self updateStatus];
 }
 
 - (void)updateStatus {
-    NSUInteger count = 0;
+    if (!self.settings) return;
+
+    NSMutableArray<NSString *> *routes = [NSMutableArray array];
     for (Link *link in self.links) {
+        NSString *transport = link->receiver ? (link->bolt ? @"Logi Bolt" : @"Logitech Unifying") : @"Bluetooth";
+        NSMutableOrderedSet<NSString *> *models = [NSMutableOrderedSet orderedSet];
+        NSMutableSet<NSString *> *connected = [NSMutableSet set];
         for (unsigned slot = 0; slot <= 6; slot++) {
-            if (link->mice[slot].active) count++;
+            Mouse *mouse = &link->mice[slot];
+            if (!isMaster(mouse->pid)) continue;
+            NSString *name = modelName(mouse->pid);
+            [models addObject:name];
+            if (mouse->active) [connected addObject:name];
         }
+        NSMutableArray<NSString *> *details = [NSMutableArray array];
+        for (NSString *name in models) {
+            [details addObject:[NSString stringWithFormat:@"%@ (%@)", name,
+                [connected containsObject:name] ? @"connected" : @"offline"]];
+        }
+        NSString *detail = nil;
+        if (details.count) detail = [details componentsJoinedByString:@", "];
+        else if (link->pairingCount == 0) detail = @"no paired devices";
+        else detail = @"waiting for an MX Master 3 or 3S";
+        [routes addObject:[NSString stringWithFormat:@"%@ — %@", transport, detail]];
     }
-    self.connectionItem.title = count ?
-        [NSString stringWithFormat:@"%lu gesture button%@ connected", (unsigned long)count, count == 1 ? @"" : @"s"] :
-        @"Looking for an MX Master 3 or 3S";
+    self.connectionLabel.stringValue = routes.count ? [routes componentsJoinedByString:@"\n"] :
+        @"Waiting for an MX Master 3, MX Master 3S, or Logitech receiver.";
+
+    self.scrollButton.state = [self scrollDirectionState];
+    SMAppServiceStatus loginStatus = SMAppService.mainAppService.status;
+    self.loginButton.state = loginStatus == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+    self.permissionsButton.hidden = CGPreflightPostEventAccess() &&
+        IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted;
 }
 
 - (void)addDevice:(IOHIDDeviceRef)device {
@@ -409,9 +513,13 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
     link->device = (IOHIDDeviceRef)CFRetain(device);
     link->receiver = receiver;
     link->bolt = pid == 0xC548;
+    link->pairingCount = -1;
+    if (!receiver) link->mice[0].pid = pid;
+    os_log(OS_LOG_DEFAULT, "Opened HID interface %{public}04x", pid);
     [self.links addObject:link];
     IOHIDDeviceRegisterInputReportCallback(device, link->input, sizeof(link->input), inputReport, (__bridge void *)link);
     [link refresh];
+    [self updateStatus];
 }
 
 - (void)removeDevice:(IOHIDDeviceRef)device {
@@ -441,14 +549,14 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
     self.manager = NULL;
 }
 
-- (void)reconnect {
+- (void)rescanDevices {
     [self stopMonitoring];
     [self startMonitoring];
     [self updateStatus];
 }
 
 - (void)didWake:(__unused NSNotification *)notification {
-    [self reconnect];
+    [self rescanDevices];
 }
 
 - (void)applicationWillTerminate:(__unused NSNotification *)notification {
