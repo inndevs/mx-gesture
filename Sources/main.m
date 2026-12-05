@@ -11,13 +11,17 @@
 static const uint8_t shortReport = 0x10, longReport = 0x11;
 static const uint8_t host = 0xFF, softwareID = 0x0B;
 static const uint16_t gestureCID = 0x00C3;
+static NSString *const reverseScrollKey = @"ReverseVerticalScroll";
+enum { wheelDiverted = 0x01, wheelInverted = 0x04, wheelCanInvert = 0x08 };
 static dispatch_queue_t actionQueue;
 static bool profileGestures;
 
 typedef struct {
     uint16_t pid;
-    uint8_t controls, controlsVersion, wirelessStatus;
-    bool divertRequested, active;
+    uint8_t controls, controlsVersion, wirelessStatus, wheel;
+    bool online, divertRequested, active;
+    bool wheelCapabilitiesKnown, canReverseWheel, wheelDirectionKnown, wheelReversed;
+    uint64_t wheelSync;
     Gesture gesture;
 } Mouse;
 
@@ -30,11 +34,13 @@ typedef struct {
     IOHIDDeviceRef device;
     bool receiver, bolt, announced;
     NSInteger pairingCount;
+    uint64_t nextWheelSync;
     Mouse mice[7]; // 0 is a direct Bluetooth connection, 1–6 are receiver slots.
     uint8_t input[64];
 }
 @property (weak) GestureApp *owner;
 - (void)refresh;
+- (void)refreshWheelDirections;
 - (void)readReport:(const uint8_t *)bytes length:(CFIndex)length reportID:(uint32_t)reportID;
 - (void)closeRestoringButton:(BOOL)restore;
 @end
@@ -147,6 +153,48 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
     uint8_t address = receiver ? (uint8_t)slot : host;
     [self send:longReport to:address feature:0 function:softwareID p0:0x1B p1:0x04 p2:0];
     [self send:longReport to:address feature:0 function:softwareID + 1 p0:0x1D p1:0x4B p2:0];
+    [self startWheelSyncForSlot:slot];
+}
+
+- (void)requestWheelStateForSlot:(unsigned)slot {
+    Mouse *mouse = &mice[slot];
+    uint8_t address = receiver ? (uint8_t)slot : host;
+    if (!mouse->wheel) {
+        [self send:longReport to:address feature:0 function:softwareID + 2 p0:0x21 p1:0x21 p2:0];
+    } else {
+        uint8_t function = mouse->wheelCapabilitiesKnown ? 0x10 : 0;
+        [self send:longReport to:address feature:mouse->wheel function:function | softwareID p0:0 p1:0 p2:0];
+    }
+}
+
+- (void)syncWheelForSlot:(unsigned)slot attempt:(unsigned)attempt {
+    Mouse *mouse = &mice[slot];
+    uint64_t sync = mouse->wheelSync;
+    [self requestWheelStateForSlot:slot];
+
+    // Bolt can drop requests while the mouse is waking up. Resume at the first
+    // unfinished step, even if the gesture button has already connected.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (!device || mice[slot].wheelSync != sync) return;
+        if (attempt < 5) {
+            [self syncWheelForSlot:slot attempt:attempt + 1];
+        } else {
+            mice[slot].wheelSync = 0;
+            os_log_error(OS_LOG_DEFAULT, "Timed out configuring the wheel at HID++ address %{public}u",
+                         receiver ? slot : host);
+        }
+    });
+}
+
+- (void)startWheelSyncForSlot:(unsigned)slot {
+    Mouse *mouse = &mice[slot];
+    if (!mouse->online || (mouse->wheelCapabilitiesKnown && !mouse->canReverseWheel)) return;
+    mouse->wheelSync = ++nextWheelSync;
+    [self syncWheelForSlot:slot attempt:1];
+}
+
+- (void)refreshWheelDirections {
+    for (unsigned slot = 0; slot <= 6; slot++) [self startWheelSyncForSlot:slot];
 }
 
 - (void)refresh {
@@ -183,7 +231,8 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
     Mouse *mouse = &mice[slot];
     bool changed = mouse->pid != pid;
     if (changed || !online) *mouse = (Mouse){.pid = pid};
-    if (online && isMaster(pid) && (changed || !mouse->active)) [self probe:slot];
+    mouse->online = online && isMaster(pid);
+    if (mouse->online && (changed || !mouse->active)) [self probe:slot];
     [self.owner updateStatus];
 }
 
@@ -260,6 +309,10 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
             [self setDiversion:YES slot:slot];
         } else if (function == softwareID + 1) {
             mouse->wirelessStatus = params[0];
+        } else if (function == softwareID + 2 && mouse->wheelSync && !mouse->wheel) {
+            mouse->wheel = params[0];
+            if (mouse->wheel) [self requestWheelStateForSlot:slot];
+            else mouse->wheelSync = 0;
         }
         return;
     }
@@ -267,6 +320,38 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
     if (feature == mouse->wirelessStatus && function == 0 && params[0] == 1) {
         mouse->gesture = (Gesture){0};
         [self setDiversion:YES slot:slot];
+        [self startWheelSyncForSlot:slot];
+        return;
+    }
+    if (feature == mouse->wheel) {
+        if (function == softwareID && mouse->wheelSync && !mouse->wheelCapabilitiesKnown) {
+            mouse->wheelCapabilitiesKnown = true;
+            mouse->canReverseWheel = (params[1] & wheelCanInvert) != 0;
+            if (mouse->canReverseWheel) [self requestWheelStateForSlot:slot];
+            else mouse->wheelSync = 0;
+        } else if (mouse->canReverseWheel &&
+                   (function == (0x10 | softwareID) || function == (0x20 | softwareID))) {
+            mouse->wheelDirectionKnown = (params[0] & wheelDiverted) == 0;
+            mouse->wheelReversed = (params[0] & wheelInverted) != 0;
+            [self.owner updateStatus];
+
+            NSNumber *selection = [NSUserDefaults.standardUserDefaults objectForKey:reverseScrollKey];
+            if (!selection || !mouse->wheelDirectionKnown || selection.boolValue == mouse->wheelReversed) {
+                mouse->wheelSync = 0;
+            } else if (function == (0x10 | softwareID) && mouse->wheelSync) {
+                // Change only inversion and preserve the rest of the wheel mode.
+                uint8_t mode = params[0] ^ wheelInverted;
+                [self send:longReport to:address feature:mouse->wheel function:0x20 | softwareID
+                       p0:mode p1:params[1] p2:params[2]];
+            }
+            if (function == (0x20 | softwareID)) {
+                os_log(OS_LOG_DEFAULT, "Vertical wheel inversion %{public}s at HID++ address %{public}u",
+                       mouse->wheelReversed ? "on" : "off", address);
+                // A write from a previous toggle can arrive after a newer read.
+                if (!mouse->wheelSync && selection && mouse->wheelDirectionKnown &&
+                    selection.boolValue != mouse->wheelReversed) [self startWheelSyncForSlot:slot];
+            }
+        }
         return;
     }
     if (feature != mouse->controls || !mouse->divertRequested) return;
@@ -320,6 +405,7 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
 @property NSTextField *connectionLabel;
 @property NSButton *permissionsButton;
 @property NSButton *loginButton;
+@property NSButton *scrollButton;
 @property NSMutableArray<Link *> *links;
 @property IOHIDManagerRef manager;
 - (void)addDevice:(IOHIDDeviceRef)device;
@@ -364,7 +450,7 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
 
 - (void)showSettings {
     if (!self.settings) {
-        self.settings = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 420, 274)
+        self.settings = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 420, 304)
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
             backing:NSBackingStoreBuffered defer:NO];
         self.settings.title = @"MX Gesture";
@@ -376,16 +462,18 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
         self.connectionLabel.textColor = NSColor.secondaryLabelColor;
         NSTextField *bindings = [NSTextField wrappingLabelWithString:
             @"Tap or ↓   Mission Control    ·    ↑   App Exposé\n←   ⌃⌥⌘C    ·    →   ⌃⌥⌘M"];
+        self.scrollButton = [NSButton checkboxWithTitle:@"Reverse Vertical Scrolling" target:self action:@selector(toggleScrollDirection)];
+        self.scrollButton.allowsMixedState = YES;
         self.loginButton = [NSButton checkboxWithTitle:@"Open at Login" target:self action:@selector(toggleLogin)];
         self.permissionsButton = [NSButton buttonWithTitle:@"Grant Permissions…" target:self action:@selector(requestPermissions)];
         NSButton *rescan = [NSButton buttonWithTitle:@"Rescan Devices" target:self action:@selector(rescanDevices)];
-        rescan.toolTip = @"Rediscover receivers and remap the gesture button on their paired mice.";
+        rescan.toolTip = @"Rediscover receivers and reapply settings to their paired mice.";
         NSButton *quit = [NSButton buttonWithTitle:@"Quit MX Gesture" target:NSApp action:@selector(terminate:)];
         NSStackView *buttons = [NSStackView stackViewWithViews:@[rescan, quit]];
         buttons.spacing = 10;
 
         NSStackView *content = [NSStackView stackViewWithViews:@[
-            self.connectionLabel, bindings, self.loginButton, self.permissionsButton, buttons
+            self.connectionLabel, bindings, self.scrollButton, self.loginButton, self.permissionsButton, buttons
         ]];
         content.orientation = NSUserInterfaceLayoutOrientationVertical;
         content.alignment = NSLayoutAttributeLeading;
@@ -413,7 +501,32 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
     self.connectionLabel = nil;
     self.permissionsButton = nil;
     self.loginButton = nil;
+    self.scrollButton = nil;
     self.settings = nil;
+}
+
+- (NSControlStateValue)scrollDirectionState {
+    NSNumber *selection = [NSUserDefaults.standardUserDefaults objectForKey:reverseScrollKey];
+    if (selection) return selection.boolValue ? NSControlStateValueOn : NSControlStateValueOff;
+
+    bool normal = false, reversed = false;
+    for (Link *link in self.links) {
+        for (unsigned slot = 0; slot <= 6; slot++) {
+            Mouse *mouse = &link->mice[slot];
+            if (!mouse->wheelDirectionKnown) continue;
+            if (mouse->wheelReversed) reversed = true;
+            else normal = true;
+        }
+    }
+    if (normal && reversed) return NSControlStateValueMixed;
+    return reversed ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+- (void)toggleScrollDirection {
+    [NSUserDefaults.standardUserDefaults setBool:[self scrollDirectionState] != NSControlStateValueOn
+                                          forKey:reverseScrollKey];
+    for (Link *link in self.links) [link refreshWheelDirections];
+    [self refreshSettingsControls];
 }
 
 - (void)requestPermissions {
@@ -468,10 +581,12 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
     NSString *status = routes.count ? [routes componentsJoinedByString:@"\n"] :
         @"Waiting for an MX Master 3, MX Master 3S, or Logitech receiver.";
     if (![self.connectionLabel.stringValue isEqualToString:status]) self.connectionLabel.stringValue = status;
+    self.scrollButton.state = [self scrollDirectionState];
 }
 
 - (void)refreshSettingsControls {
     if (!self.settings) return;
+    self.scrollButton.state = [self scrollDirectionState];
     SMAppServiceStatus loginStatus = SMAppService.mainAppService.status;
     self.loginButton.state = loginStatus == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     self.permissionsButton.hidden = CGPreflightPostEventAccess() &&
@@ -502,7 +617,7 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
     link->receiver = receiver;
     link->bolt = pid == 0xC548;
     link->pairingCount = -1;
-    if (!receiver) link->mice[0].pid = pid;
+    if (!receiver) link->mice[0] = (Mouse){.pid = pid, .online = true};
     os_log(OS_LOG_DEFAULT, "Opened HID interface %{public}04x", pid);
     [self.links addObject:link];
     IOHIDDeviceRegisterInputReportCallback(device, link->input, sizeof(link->input), inputReport, (__bridge void *)link);
