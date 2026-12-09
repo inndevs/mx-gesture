@@ -21,7 +21,7 @@ typedef struct {
     uint8_t controls, controlsVersion, wirelessStatus, wheel;
     bool online, divertRequested, active;
     bool wheelCapabilitiesKnown, canReverseWheel, wheelDirectionKnown, wheelReversed;
-    uint64_t wheelSync;
+    uint64_t wheelSync, buttonSync;
     Gesture gesture;
 } Mouse;
 
@@ -34,7 +34,7 @@ typedef struct {
     IOHIDDeviceRef device;
     bool receiver, bolt, announced;
     NSInteger pairingCount;
-    uint64_t nextWheelSync;
+    uint64_t nextSync;
     Mouse mice[7]; // 0 is a direct Bluetooth connection, 1–6 are receiver slots.
     uint8_t input[64];
 }
@@ -149,11 +149,49 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
 - (void)probe:(unsigned)slot {
     Mouse *mouse = &mice[slot];
     mouse->gesture = (Gesture){0};
+    [self startButtonSyncForSlot:slot];
+    [self startWheelSyncForSlot:slot];
+}
+
+- (void)requestButtonStateForSlot:(unsigned)slot {
+    Mouse *mouse = &mice[slot];
     // Root/GetFeature lookups use different software IDs to match their replies.
     uint8_t address = receiver ? (uint8_t)slot : host;
-    [self send:longReport to:address feature:0 function:softwareID p0:0x1B p1:0x04 p2:0];
-    [self send:longReport to:address feature:0 function:softwareID + 1 p0:0x1D p1:0x4B p2:0];
-    [self startWheelSyncForSlot:slot];
+    if (!mouse->controls) {
+        [self send:longReport to:address feature:0 function:softwareID p0:0x1B p1:0x04 p2:0];
+    } else {
+        [self setDiversion:YES slot:slot];
+    }
+    if (!mouse->wirelessStatus) {
+        [self send:longReport to:address feature:0 function:softwareID + 1 p0:0x1D p1:0x4B p2:0];
+    }
+}
+
+- (void)syncButtonForSlot:(unsigned)slot attempt:(unsigned)attempt {
+    uint64_t sync = mice[slot].buttonSync;
+    [self requestButtonStateForSlot:slot];
+
+    // Receivers can drop requests while the mouse is waking up. Keep resending
+    // the first unfinished step until the diversion is confirmed.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        Mouse *mouse = &mice[slot];
+        if (!device || mouse->buttonSync != sync || !mouse->online || mouse->active) return;
+        if (attempt < 10) {
+            [self syncButtonForSlot:slot attempt:attempt + 1];
+        } else {
+            mouse->buttonSync = 0;
+            os_log_error(OS_LOG_DEFAULT, "Timed out connecting the gesture button at HID++ address %{public}u",
+                         receiver ? slot : host);
+        }
+    });
+}
+
+- (void)startButtonSyncForSlot:(unsigned)slot {
+    Mouse *mouse = &mice[slot];
+    if (!mouse->online) return;
+    mouse->active = false;
+    mouse->buttonSync = ++nextSync;
+    [self syncButtonForSlot:slot attempt:1];
 }
 
 - (void)requestWheelStateForSlot:(unsigned)slot {
@@ -189,7 +227,7 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
 - (void)startWheelSyncForSlot:(unsigned)slot {
     Mouse *mouse = &mice[slot];
     if (!mouse->online || (mouse->wheelCapabilitiesKnown && !mouse->canReverseWheel)) return;
-    mouse->wheelSync = ++nextWheelSync;
+    mouse->wheelSync = ++nextSync;
     [self syncWheelForSlot:slot attempt:1];
 }
 
@@ -306,7 +344,7 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
         if (function == softwareID && params[0]) {
             mouse->controls = params[0];
             mouse->controlsVersion = params[2];
-            [self setDiversion:YES slot:slot];
+            if (!mouse->active) [self setDiversion:YES slot:slot];
         } else if (function == softwareID + 1) {
             mouse->wirelessStatus = params[0];
         } else if (function == softwareID + 2 && mouse->wheelSync && !mouse->wheel) {
@@ -319,7 +357,7 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
 
     if (feature == mouse->wirelessStatus && function == 0 && params[0] == 1) {
         mouse->gesture = (Gesture){0};
-        [self setDiversion:YES slot:slot];
+        [self startButtonSyncForSlot:slot];
         [self startWheelSyncForSlot:slot];
         return;
     }
