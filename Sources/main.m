@@ -19,7 +19,7 @@ static bool profileGestures;
 typedef struct {
     uint16_t pid;
     uint8_t controls, controlsVersion, wirelessStatus, wheel;
-    bool online, divertRequested, active;
+    bool online, linkReported, divertRequested, active, wirelessStatusKnown;
     bool wheelCapabilitiesKnown, canReverseWheel, wheelDirectionKnown, wheelReversed;
     uint64_t wheelSync, buttonSync;
     Gesture gesture;
@@ -32,9 +32,9 @@ typedef struct {
 @interface Link : NSObject {
 @public
     IOHIDDeviceRef device;
-    bool receiver, bolt, announced;
+    bool receiver, bolt, notificationsEnabled, announced;
     NSInteger pairingCount;
-    uint64_t nextSync;
+    uint64_t nextSync, receiverSync;
     Mouse mice[7]; // 0 is a direct Bluetooth connection, 1–6 are receiver slots.
     uint8_t input[64];
 }
@@ -42,7 +42,7 @@ typedef struct {
 - (void)refresh;
 - (void)refreshWheelDirections;
 - (void)readReport:(const uint8_t *)bytes length:(CFIndex)length reportID:(uint32_t)reportID;
-- (void)closeRestoringButton:(BOOL)restore;
+- (void)closeRestoringButton:(BOOL)restore closeDevice:(BOOL)closeDevice;
 @end
 
 static uint16_t be16(const uint8_t *bytes) {
@@ -159,10 +159,9 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
     uint8_t address = receiver ? (uint8_t)slot : host;
     if (!mouse->controls) {
         [self send:longReport to:address feature:0 function:softwareID p0:0x1B p1:0x04 p2:0];
-    } else {
+    } else if (!mouse->active) {
         [self setDiversion:YES slot:slot];
-    }
-    if (!mouse->wirelessStatus) {
+    } else if (!mouse->wirelessStatusKnown) {
         [self send:longReport to:address feature:0 function:softwareID + 1 p0:0x1D p1:0x4B p2:0];
     }
 }
@@ -172,16 +171,19 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
     [self requestButtonStateForSlot:slot];
 
     // Receivers can drop requests while the mouse is waking up. Keep resending
-    // the first unfinished step until the diversion is confirmed.
+    // the first unfinished step until diversion and reconnect status are set up.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         Mouse *mouse = &mice[slot];
-        if (!device || mouse->buttonSync != sync || !mouse->online || mouse->active) return;
+        if (!device || mouse->buttonSync != sync || !mouse->online ||
+            (mouse->active && mouse->wirelessStatusKnown)) return;
         if (attempt < 10) {
             [self syncButtonForSlot:slot attempt:attempt + 1];
         } else {
             mouse->buttonSync = 0;
-            os_log_error(OS_LOG_DEFAULT, "Timed out connecting the gesture button at HID++ address %{public}u",
-                         receiver ? slot : host);
+            if (!mouse->active) {
+                os_log_error(OS_LOG_DEFAULT, "Timed out connecting the gesture button at HID++ address %{public}u",
+                             receiver ? slot : host);
+            }
         }
     });
 }
@@ -235,24 +237,53 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
     for (unsigned slot = 0; slot <= 6; slot++) [self startWheelSyncForSlot:slot];
 }
 
+- (void)requestReceiverState {
+    if (!notificationsEnabled) {
+        [self send:shortReport to:host feature:0x81 function:0 p0:0 p1:0 p2:0];
+    } else if (pairingCount < 0) {
+        [self send:shortReport to:host feature:0x81 function:0x02 p0:0 p1:0 p2:0];
+    }
+}
+
+- (void)syncReceiverAttempt:(unsigned)attempt {
+    uint64_t sync = receiverSync;
+    [self requestReceiverState];
+
+    // Receivers can drop HID++ register commands right after USB enumeration or wake.
+    // Retry until wireless notifications are confirmed on and pairing count is known.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (!device || receiverSync != sync || announced) return;
+        if (attempt < 10) {
+            [self syncReceiverAttempt:attempt + 1];
+        } else {
+            receiverSync = 0;
+            os_log_error(OS_LOG_DEFAULT, "Timed out initializing %{public}s receiver (notifications=%{public}d, pairingCount=%{public}ld)",
+                         bolt ? "Bolt" : "Unifying", notificationsEnabled, (long)pairingCount);
+            if (!notificationsEnabled) {
+                [self send:shortReport to:host feature:0x80 function:0 p0:0 p1:1 p2:0];
+            }
+            [self announceSlots];
+        }
+    });
+}
+
 - (void)refresh {
     if (!receiver) {
         [self probe:0];
         return;
     }
 
-    // Turn on wireless notifications before triggering device arrivals. Some
-    // receivers with notifications disabled acknowledge the trigger silently.
-    [self send:shortReport to:host feature:0x81 function:0x02 p0:0 p1:0 p2:0];
-    [self send:shortReport to:host feature:0x81 function:0 p0:0 p1:0 p2:0];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        [self announceSlots];
-    });
+    notificationsEnabled = false;
+    announced = false;
+    pairingCount = -1;
+    receiverSync = ++nextSync;
+    [self syncReceiverAttempt:1];
 }
 
 - (void)announceSlots {
     if (!device || announced) return;
     announced = true;
+    receiverSync = 0;
     [self send:shortReport to:host feature:0x80 function:0x02 p0:0x02 p1:0 p2:0];
     if (pairingCount == 0) return;
 
@@ -265,12 +296,13 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
     }
 }
 
-- (void)recordSlot:(unsigned)slot pid:(uint16_t)pid online:(BOOL)online {
+- (void)recordSlot:(unsigned)slot pid:(uint16_t)pid online:(BOOL)online fromLink:(BOOL)fromLink {
     Mouse *mouse = &mice[slot];
     bool changed = mouse->pid != pid;
     if (changed || !online) *mouse = (Mouse){.pid = pid};
+    if (fromLink) mouse->linkReported = true;
     mouse->online = online && isMaster(pid);
-    if (mouse->online && (changed || !mouse->active)) [self probe:slot];
+    if (mouse->online && (fromLink || changed || !mouse->active)) [self probe:slot];
     [self.owner updateStatus];
 }
 
@@ -300,26 +332,50 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
     uint8_t address = bytes[1], feature = bytes[2], function = bytes[3];
     const uint8_t *params = bytes + 4;
     if (receiver && address == host) {
-        if (feature == 0x81 && function == 0x02) {
-            pairingCount = params[1];
-            os_log(OS_LOG_DEFAULT, "%{public}s receiver reports %{public}ld paired device(s)",
-                   bolt ? "Bolt" : "Unifying", (long)pairingCount);
-            [self.owner updateStatus];
-        } else if (feature == 0x81 && function == 0) {
-            if (params[1] & 1) [self announceSlots];
-            else [self send:shortReport to:host feature:0x80 function:0
+        if (feature == 0x81 && function == 0) {
+            if (params[1] & 1) {
+                if (!notificationsEnabled) {
+                    notificationsEnabled = true;
+                    os_log_info(OS_LOG_DEFAULT, "%{public}s receiver wireless notifications already enabled",
+                                bolt ? "Bolt" : "Unifying");
+                    if (pairingCount < 0) [self requestReceiverState];
+                    else [self announceSlots];
+                }
+            } else {
+                [self send:shortReport to:host feature:0x80 function:0
                        p0:params[0] p1:params[1] | 1 p2:params[2]];
+            }
         } else if (feature == 0x80 && function == 0) {
-            [self announceSlots];
+            if (!notificationsEnabled) {
+                notificationsEnabled = true;
+                os_log(OS_LOG_DEFAULT, "Enabled wireless notifications on %{public}s receiver",
+                       bolt ? "Bolt" : "Unifying");
+                if (pairingCount < 0) [self requestReceiverState];
+                else [self announceSlots];
+            }
+        } else if (feature == 0x81 && function == 0x02) {
+            bool hadCount = pairingCount >= 0;
+            pairingCount = params[1];
+            if (!hadCount) {
+                os_log(OS_LOG_DEFAULT, "%{public}s receiver reports %{public}ld paired device(s)",
+                       bolt ? "Bolt" : "Unifying", (long)pairingCount);
+                [self.owner updateStatus];
+            }
+            if (notificationsEnabled) [self announceSlots];
         } else if (feature == 0x83 && function == 0xB5 && length == 20) {
             int slot = bolt ? params[0] - 0x50 : params[0] - 0x20 + 1;
             uint16_t pid = bolt ? ((uint16_t)params[3] << 8) | params[2] : be16(params + 3);
             os_log_info(OS_LOG_DEFAULT, "Receiver slot %{public}d: product %{public}04x, flags %{public}02x",
                         slot, pid, params[1]);
             if (slot >= 1 && slot <= 6 && isMaster(pid)) {
+                Mouse *mouse = &mice[slot];
+                if (!bolt && mouse->linkReported && mouse->pid == pid) return;
                 BOOL online = !bolt || (params[1] & 0x40) == 0;
-                [self recordSlot:(unsigned)slot pid:pid online:online];
+                [self recordSlot:(unsigned)slot pid:pid online:online fromLink:NO];
             }
+        } else if (feature == 0x8F) {
+            os_log_info(OS_LOG_DEFAULT, "Receiver HID++ error for %{public}02x/%{public}02x: %{public}02x",
+                        function, params[0], params[1]);
         }
         return;
     }
@@ -328,7 +384,7 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
     unsigned slot = receiver ? address : 0;
     Mouse *mouse = &mice[slot];
     if (receiver && feature == 0x40 && (function & 2) && reportID == shortReport) {
-        [self recordSlot:slot pid:0 online:NO];
+        [self recordSlot:slot pid:0 online:NO fromLink:NO];
         return;
     }
     if (receiver && feature == 0x41 && (reportID == shortReport || function == (bolt ? 0x10 : 0x04))) {
@@ -336,17 +392,23 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
         os_log_info(OS_LOG_DEFAULT, "Receiver link on slot %{public}u: product %{public}04x, flags %{public}02x",
                     slot, pid, params[0]);
         if (!pid) pid = mouse->pid;
-        [self recordSlot:slot pid:pid online:(params[0] & 0x40) == 0];
+        [self recordSlot:slot pid:pid online:(params[0] & 0x40) == 0 fromLink:YES];
         return;
     }
 
     if (feature == 0) {
-        if (function == softwareID && params[0]) {
-            mouse->controls = params[0];
-            mouse->controlsVersion = params[2];
-            if (!mouse->active) [self setDiversion:YES slot:slot];
+        if (function == softwareID) {
+            if (params[0]) {
+                mouse->controls = params[0];
+                mouse->controlsVersion = params[2];
+                if (!mouse->active) [self setDiversion:YES slot:slot];
+            } else {
+                mouse->buttonSync = 0;
+            }
         } else if (function == softwareID + 1) {
+            mouse->wirelessStatusKnown = true;
             mouse->wirelessStatus = params[0];
+            if (mouse->active) mouse->buttonSync = 0;
         } else if (function == softwareID + 2 && mouse->wheelSync && !mouse->wheel) {
             mouse->wheel = params[0];
             if (mouse->wheel) [self requestWheelStateForSlot:slot];
@@ -355,11 +417,28 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
         return;
     }
 
-    if (feature == mouse->wirelessStatus && function == 0 && params[0] == 1) {
+    if (mouse->wirelessStatus && feature == mouse->wirelessStatus && function == 0 && params[0] == 1) {
+        mouse->online = isMaster(mouse->pid);
         mouse->gesture = (Gesture){0};
         [self startButtonSyncForSlot:slot];
         [self startWheelSyncForSlot:slot];
         return;
+    }
+    if (feature == mouse->controls && mouse->divertRequested &&
+        function == (0x30 | softwareID) && be16(params) == gestureCID) {
+        if (!mouse->active) {
+            mouse->active = true;
+            os_log(OS_LOG_DEFAULT, "Gesture button connected via %{public}s on HID++ address %{public}u (controls v%{public}u)",
+                   receiver ? (bolt ? "Bolt" : "Unifying") : "Bluetooth", address, mouse->controlsVersion);
+            [self.owner updateStatus];
+        }
+        if (mouse->wirelessStatusKnown) mouse->buttonSync = 0;
+        else if (mouse->buttonSync) [self requestButtonStateForSlot:slot];
+        return;
+    }
+    if (feature < 0x40 && isMaster(mouse->pid) && !mouse->active && !mouse->buttonSync) {
+        mouse->online = true;
+        [self probe:slot];
     }
     if (feature == mouse->wheel) {
         if (function == softwareID && mouse->wheelSync && !mouse->wheelCapabilitiesKnown) {
@@ -393,15 +472,6 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
         return;
     }
     if (feature != mouse->controls || !mouse->divertRequested) return;
-    if (function == (0x30 | softwareID) && be16(params) == gestureCID) {
-        if (!mouse->active) {
-            mouse->active = true;
-            os_log(OS_LOG_DEFAULT, "Gesture button connected via %{public}s on HID++ address %{public}u (controls v%{public}u)",
-                   receiver ? (bolt ? "Bolt" : "Unifying") : "Bluetooth", address, mouse->controlsVersion);
-            [self.owner updateStatus];
-        }
-        return;
-    }
 
     if (length != 20) return;
     if (function == 0) {
@@ -423,7 +493,7 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
     }
 }
 
-- (void)closeRestoringButton:(BOOL)restore {
+- (void)closeRestoringButton:(BOOL)restore closeDevice:(BOOL)closeDevice {
     if (!device) return;
     if (restore) {
         for (unsigned slot = 0; slot <= 6; slot++) {
@@ -431,7 +501,7 @@ static void inputReport(void *context, IOReturn result, __unused void *sender, _
         }
     }
     IOHIDDeviceRegisterInputReportCallback(device, input, sizeof(input), NULL, NULL);
-    if (restore) IOHIDDeviceClose(device, kIOHIDOptionsTypeNone);
+    if (closeDevice) IOHIDDeviceClose(device, kIOHIDOptionsTypeNone);
     CFRelease(device);
     device = NULL;
 }
@@ -668,7 +738,7 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
         return link->device == device;
     }];
     if (index == NSNotFound) return;
-    [self.links[index] closeRestoringButton:NO];
+    [self.links[index] closeRestoringButton:NO closeDevice:NO];
     [self.links removeObjectAtIndex:index];
     [self updateStatus];
 }
@@ -682,26 +752,28 @@ static void deviceRemoved(void *context, __unused IOReturn result, __unused void
     IOHIDManagerScheduleWithRunLoop(self.manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
 }
 
-- (void)stopMonitoring {
-    for (Link *link in self.links) [link closeRestoringButton:YES];
+- (void)stopMonitoringRestoringButtons:(BOOL)restore {
+    for (Link *link in self.links) [link closeRestoringButton:restore closeDevice:YES];
     [self.links removeAllObjects];
+    if (!self.manager) return;
     IOHIDManagerUnscheduleFromRunLoop(self.manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
     CFRelease(self.manager);
     self.manager = NULL;
 }
 
 - (void)rescanDevices {
-    [self stopMonitoring];
+    [self stopMonitoringRestoringButtons:NO];
     [self startMonitoring];
     [self updateStatus];
 }
 
 - (void)didWake:(__unused NSNotification *)notification {
+    os_log_info(OS_LOG_DEFAULT, "System woke from sleep; rescanning HID devices");
     [self rescanDevices];
 }
 
 - (void)applicationWillTerminate:(__unused NSNotification *)notification {
-    [self stopMonitoring];
+    [self stopMonitoringRestoringButtons:YES];
 }
 
 @end
